@@ -31,9 +31,7 @@ go build -o wacli .
 
 En Windows:
 
-```powershell
-go build -o wacli.exe .
-```
+Run build.bat
 
 ## Conexión
 
