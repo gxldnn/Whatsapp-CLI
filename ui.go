@@ -15,8 +15,6 @@ import (
 	"github.com/mdp/qrterminal/v3"
 )
 
-// ---------- mensajes internos de Bubble Tea ----------
-
 type (
 	unlockedMsg    struct{ app *App }
 	unlockErrMsg   struct{ err error }
@@ -32,6 +30,7 @@ type (
 	avatarMsg      struct{}
 )
 
+// Envía actualizaciones periódicas a la interfaz.
 func tickCmd() tea.Cmd {
 	return tea.Tick(20*time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
 }
@@ -51,11 +50,11 @@ const (
 type focus int
 
 const (
-	fChat focus = iota // conversación: permite escribir y desplazar mensajes
-	fMenu              // navegación entre secciones
+	fChat focus = iota
+	fMenu
 	fSearch
 	fSettings
-	fList // selección de chats/contactos: solo navegar y abrir con Enter
+	fList
 )
 
 type model struct {
@@ -63,7 +62,6 @@ type model struct {
 	st   state
 	app  *App
 
-	// login
 	creating bool
 	step     int
 	pw1      string
@@ -72,13 +70,12 @@ type model struct {
 	qr       string
 	fatal    string
 
-	// principal
 	chats          []chatItem
-	sel            int // índice dentro de vis()
-	tab            int // 0 chats, 1 grupos, 2 contactos
+	sel            int
+	tab            int
 	menuSel        int
 	focus          focus
-	menuFromList   bool // al cerrar el menú, volver al selector de chats o a la conversación
+	menuFromList   bool
 	searchFromList bool
 	online         bool
 	cur            string
@@ -91,9 +88,8 @@ type model struct {
 	status         string
 	imgCache       map[string]string
 
-	// configuración
 	inSettings bool
-	setSel     int // 0 = color, 1 = idioma
+	setSel     int
 }
 
 func newModel() model {
@@ -126,8 +122,6 @@ func newModel() model {
 
 func (m model) Init() tea.Cmd { return textinput.Blink }
 
-// ---------- layout ----------
-
 func (m model) leftW() int {
 	w := m.w * 3 / 10
 	if w < 34 {
@@ -144,7 +138,6 @@ func (m model) leftW() int {
 func (m model) rightW() int { return m.w - m.leftW() }
 func (m model) msgH() int   { return max(3, m.h-18) }
 
-// vis devuelve los chats visibles según la pestaña y el buscador.
 func (m model) vis() []chatItem {
 	q := strings.ToLower(strings.TrimSpace(m.search.Value()))
 	var out []chatItem
@@ -170,8 +163,6 @@ func (m model) vis() []chatItem {
 	}
 	return out
 }
-
-// ---------- Update ----------
 
 func (m model) quit() (tea.Model, tea.Cmd) {
 	cleanupTmp()
@@ -255,7 +246,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case welcomeDoneMsg:
 		m.st = stMain
 		m.refreshChats()
-		// Al entrar, primero se elige un chat; no se puede escribir hasta abrirlo.
+
 		m.focus = fList
 		m.input.Blur()
 		return m, tickCmd()
@@ -264,7 +255,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tickCmd()
 
 	case avatarMsg:
-		return m, nil // basta con volver a pintar
+		return m, nil
 
 	case refreshMsg:
 		if m.st == stMain {
@@ -284,6 +275,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		} else if !msg.m.FromMe {
 			m.unread[msg.m.Chat]++
 		}
+		if !msg.m.FromMe {
+			playNotifSound()
+		}
 		m.status = ""
 		m.refreshChats()
 		return m, nil
@@ -298,7 +292,6 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// parpadeo del cursor, etc.
 	var cmd tea.Cmd
 	switch {
 	case m.st == stMain && m.focus == fSearch:
@@ -313,10 +306,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 func (m model) updateLogin(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.st == stUnlocking {
-		return m, nil // ya está descifrando: ignorar teclas (evita lanzar dos desbloqueos a la vez)
+		return m, nil
 	}
 	switch k.String() {
-	case "tab": // mostrar / ocultar la contraseña
+	case "tab":
 		if m.pwInput.EchoMode == textinput.EchoPassword {
 			m.pwInput.EchoMode = textinput.EchoNormal
 		} else {
@@ -324,7 +317,7 @@ func (m model) updateLogin(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "enter":
-		// continúa abajo
+
 	default:
 		m.err = ""
 		var cmd tea.Cmd
@@ -370,7 +363,7 @@ func (m *model) refreshChats() {
 				break
 			}
 		}
-		if !found { // p. ej. un chat LID que acaba de fusionarse con su número
+		if !found {
 			m.cur = ""
 			m.msgs = nil
 		}
@@ -382,7 +375,7 @@ func (m *model) refreshChats() {
 			break
 		}
 	}
-	// Fotos de perfil: primero las de la pestaña visible, luego el resto.
+
 	var ids []string
 	for _, c := range m.vis() {
 		ids = append(ids, c.JID)
@@ -427,8 +420,6 @@ func (m model) lastImage() []byte {
 	return nil
 }
 
-// toggleZone alterna entre la zona de menú (Chats, Grupos, Contactos,
-// Configuración, Salir) y la zona de conversación/configuración.
 func (m model) toggleZone() model {
 	if m.focus == fMenu {
 		if m.inSettings {
@@ -458,16 +449,16 @@ func (m model) updateMain(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if !m.inSettings && m.cur != "" {
 		switch k.String() {
-		case "ctrl+e": // abrir la última imagen del chat en el visor del sistema
-			if data := m.lastImage(); len(data) == 0 {
+		case "ctrl+e":
+			if countImages(m.app.db, m.cur) == 0 {
 				m.status = T("err_no_image")
-			} else if err := openExternal(data); err != nil {
+			} else if err := openGallery(m.app, m.cur); err != nil {
 				m.status = err.Error()
 			} else {
 				m.status = ""
 			}
 			return m, nil
-		case "ctrl+p": // abrir la foto de perfil a tamaño completo
+		case "ctrl+p":
 			if data := m.app.avatarData(m.cur); len(data) == 0 {
 				m.status = T("err_no_avatar")
 			} else if err := openExternal(data); err != nil {
@@ -497,7 +488,7 @@ func (m model) updateMain(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.toChatFocus()
 			}
 		case "esc":
-			// ESC mantiene el foco en la lista de la pestaña actual.
+
 			m.search.Blur()
 			m.input.Blur()
 		}
@@ -506,8 +497,7 @@ func (m model) updateMain(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	switch k.String() {
 	case "up":
-		// Dentro de una conversación, las flechas desplazan los mensajes;
-		// nunca cambian el chat seleccionado en la lista lateral.
+
 		m.scrollBy(3)
 		return m, nil
 	case "down":
@@ -608,13 +598,26 @@ func (m model) updateSettings(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.setSel--
 		}
 	case "down":
-		if m.setSel < 1 {
+		if m.setSel < 2 {
 			m.setSel++
 		}
 	case "left":
 		m.changeSetting(-1)
-	case "right", "enter", " ":
+	case "right":
 		m.changeSetting(1)
+	case "enter", " ":
+		if m.setSel == 2 {
+			// Enter/espacio: silenciar o volver al volumen máximo.
+			if cfg.Volume > 0 {
+				cfg.Volume = 0
+			} else {
+				cfg.Volume = 100
+			}
+			saveConfig()
+			playNotifSound()
+		} else {
+			m.changeSetting(1)
+		}
 	case "esc":
 		m.inSettings = false
 		if m.menuFromList {
@@ -628,6 +631,12 @@ func (m model) updateSettings(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *model) changeSetting(d int) {
+	if m.setSel == 2 {
+		cfg.Volume = max(0, min(100, cfg.Volume+d*10))
+		saveConfig()
+		playNotifSound() // vista previa al cambiar el volumen
+		return
+	}
 	if m.setSel == 0 {
 		n := len(presets)
 		cfg.Theme = ((cfg.Theme+d)%n + n) % n
@@ -641,7 +650,7 @@ func (m *model) changeSetting(d int) {
 	}
 	saveConfig()
 	if m.app != nil {
-		m.refreshChats() // las vistas previas ("Tú: ", "[Imagen]") dependen del idioma
+		m.refreshChats()
 	}
 }
 
@@ -680,12 +689,23 @@ func (m model) updateSearch(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, cmd
 }
 
-// ---------- utilidades de estilo ----------
-
 func dim(s string) string { return lipgloss.NewStyle().Foreground(cDim).Render(s) }
 
 func (m model) center(s string) string {
 	return lipgloss.Place(m.w, m.h, lipgloss.Center, lipgloss.Center, s)
+}
+
+const appName = "Whats-GoCLI"
+
+// Banner grande del nombre; si no cabe en la terminal, usa solo texto.
+func appBanner(maxW int) string {
+	fig := figure.NewFigure(appName, "slant", true).String()
+	for _, l := range strings.Split(fig, "\n") {
+		if lipgloss.Width(l) > maxW {
+			return lipgloss.NewStyle().Foreground(lipgloss.Color(violets[0])).Bold(true).Render(appName)
+		}
+	}
+	return gradient(fig, violets)
 }
 
 func gradient(s string, cols []string) string {
@@ -768,8 +788,6 @@ func dayLabel(t time.Time) string {
 	return t.Format("02/01/2006")
 }
 
-// ---------- View ----------
-
 func (m model) View() string {
 	if m.w == 0 || m.h == 0 {
 		return ""
@@ -781,7 +799,7 @@ func (m model) View() string {
 		return m.viewQR()
 	case stConnecting:
 		return m.center(lipgloss.JoinVertical(lipgloss.Center,
-			gradient(figure.NewFigure("WaCLI", "slant", true).String(), violets), "", dim(T("connecting"))))
+			appBanner(m.w-4), "", dim(T("connecting"))))
 	case stWelcome:
 		return m.viewWelcome()
 	case stFatal:
@@ -792,7 +810,7 @@ func (m model) View() string {
 }
 
 func (m model) viewLogin() string {
-	title := gradient(figure.NewFigure("WaCLI", "slant", true).String(), violets)
+	title := appBanner(m.w - 4)
 
 	prompt := T("pw_enter")
 	if m.creating {
@@ -853,9 +871,6 @@ func (m model) viewMain() string {
 	return lipgloss.JoinVertical(lipgloss.Left, m.viewTop(), body, m.viewFooter())
 }
 
-// viewTop: cabecera de 3 líneas con columnas de ancho fijo. Todo se trunca al
-// ancho disponible para que nunca haga salto de línea (eso es lo que
-// descuadraba el header con nombres largos o terminales estrechas).
 func (m model) viewTop() string {
 	iw := m.w - 4
 	logo := lipgloss.NewStyle().Foreground(cMagenta).Bold(true).Render("╭────╮\n│ WA │\n╰────╯")
@@ -879,7 +894,7 @@ func (m model) viewTop() string {
 	lw := iw - rw - 1
 	tw := max(1, lw-6-3)
 	title := lipgloss.JoinVertical(lipgloss.Left,
-		lipgloss.NewStyle().Foreground(cMagenta).Bold(true).Render(ansi.Truncate("WhatsApp CLI", tw, "…")),
+		lipgloss.NewStyle().Foreground(cMagenta).Bold(true).Render(ansi.Truncate(appName, tw, "…")),
 		lipgloss.NewStyle().Foreground(cText).Render(ansi.Truncate(T("tagline"), tw, "…")),
 		"")
 	left := lipgloss.NewStyle().Width(lw).Render(lipgloss.JoinHorizontal(lipgloss.Top, logo, "   ", title))
@@ -898,7 +913,7 @@ func (m model) viewFooter() string {
 	clock := lipgloss.NewStyle().Foreground(cMagenta).Bold(true).Render(time.Now().Format("15:04"))
 	avail := max(1, iw-lipgloss.Width(clock)-1)
 	left := ""
-	// Añadimos atajos mientras quepan, para no cortar ninguno a medias.
+
 	for _, hn := range hints {
 		chip := lipgloss.NewStyle().Foreground(cLavender).Background(cChip).Padding(0, 1).Render(hn[0])
 		part := chip + " " + lipgloss.NewStyle().Foreground(cText).Render(hn[1])
@@ -916,7 +931,6 @@ func (m model) viewFooter() string {
 		Padding(0, 1).Width(m.w - 2).Render(left + strings.Repeat(" ", gap) + clock)
 }
 
-// textLine: texto a la izquierda (truncado) y un texto corto a la derecha.
 func textLine(total int, left, right string, fgL, fgR, bg lipgloss.TerminalColor, bold bool) string {
 	rw := lipgloss.Width(right)
 	gap := 0
@@ -937,7 +951,6 @@ func textLine(total int, left, right string, fgL, fgR, bg lipgloss.TerminalColor
 	return l + g + r
 }
 
-// avSize: tamaño del avatar en la lista según la altura de la terminal.
 func (m model) avSize() (cols, rows int) {
 	if m.h >= 34 {
 		return 6, 3
@@ -945,7 +958,6 @@ func (m model) avSize() (cols, rows int) {
 	return 4, 2
 }
 
-// rowH: alto de cada fila de chat (con una línea de separación si el avatar es grande).
 func (m model) rowH() int {
 	if _, r := m.avSize(); r == 3 {
 		return 4
@@ -953,8 +965,6 @@ func (m model) rowH() int {
 	return 2
 }
 
-// avatarBlock devuelve rows líneas de exactamente cols celdas: la foto de
-// perfil si existe, o un recuadro de color con la inicial.
 func (m model) avatarBlock(jid, name string, cols, rows int, selected bool) []string {
 	if m.app != nil {
 		if data := m.app.avatarData(jid); len(data) > 0 {
@@ -1095,7 +1105,7 @@ func (m model) viewLeft(w, h int) string {
 	}
 	bc := cBorder
 	if m.focus == fMenu || m.focus == fList {
-		bc = cPurple // menú o selector de chats activo
+		bc = cPurple
 	}
 	return lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(bc).
 		Width(iw).Height(ih).MaxHeight(ih + 2).Render(strings.Join(lines, "\n"))
@@ -1128,6 +1138,15 @@ func (m model) viewSettings(iw, ih int) string {
 	}
 	colorName := lipgloss.NewStyle().Foreground(cLavender).Bold(true).Render(T("c_" + presets[cfg.Theme].key))
 
+	filled := cfg.Volume / 10
+	volBar := lipgloss.NewStyle().Foreground(cSelBg).Render(strings.Repeat("█", filled)) +
+		lipgloss.NewStyle().Foreground(cDim).Render(strings.Repeat("░", 10-filled))
+	volTxt := fmt.Sprintf("%d%%", cfg.Volume)
+	if cfg.Volume == 0 {
+		volTxt = T("s_muted")
+	}
+	volTxt = lipgloss.NewStyle().Foreground(cLavender).Bold(true).Render(volTxt)
+
 	content := lipgloss.JoinVertical(lipgloss.Left,
 		"",
 		"  "+lipgloss.NewStyle().Foreground(cMagenta).Bold(true).Render("✱ "+T("settings")),
@@ -1136,6 +1155,9 @@ func (m model) viewSettings(iw, ih int) string {
 		"    "+strings.Join(sw, ""),
 		"",
 		label(1, T("s_lang"))+"   "+chip("English", cfg.Lang == "en")+" "+chip("Español", cfg.Lang == "es"),
+		"",
+		label(2, T("s_vol"))+"   "+volTxt,
+		"    "+volBar,
 		"",
 		"",
 		"  "+dim(ansi.Truncate(T("s_hint"), max(5, iw-4), "…")),
@@ -1184,7 +1206,7 @@ func (m model) viewRight(w, h int) string {
 	mh := max(1, ih-8)
 	var area string
 	if m.cur == "" {
-		logo := gradient(figure.NewFigure("WaCLI", "slant", true).String(), violets)
+		logo := appBanner(m.w - 4)
 		area = lipgloss.Place(iw, mh, lipgloss.Center, lipgloss.Center,
 			lipgloss.JoinVertical(lipgloss.Center, logo, "", dim(T("pick_chat"))))
 	} else {
@@ -1223,15 +1245,13 @@ func (m model) viewRight(w, h int) string {
 		Width(iw).Height(ih).MaxHeight(ih + 2).Render(content)
 }
 
-// ---------- conversación ----------
-
 func (m model) renderMsgs() []string {
 	w := m.rightW() - 4
 	maxB := min(w*7/10, 70)
 	if maxB < 24 {
 		maxB = max(12, w)
 	}
-	wideB := max(maxB, w-2) // las imágenes pueden ocupar todo el ancho
+	wideB := max(maxB, w-2)
 	var lines []string
 	last := ""
 	for _, x := range m.msgs {
@@ -1273,9 +1293,16 @@ func (m model) imageStr(x Msg, cols, rows int) string {
 
 func (m model) bubble(x Msg, maxB int) string {
 	inner := maxB - 4
-	meta := x.TS.Format("15:04")
+	timeStr := x.TS.Format("15:04")
+	meta := timeStr
+	tick := ""
 	if x.FromMe {
-		meta += " ✓"
+		// ✓ enviado, ✓✓ entregado, ✓✓ azul leído.
+		tick = " ✓"
+		if x.Status >= 2 {
+			tick = " ✓✓"
+		}
+		meta += tick
 	}
 	mw := lipgloss.Width(meta)
 
@@ -1284,6 +1311,16 @@ func (m model) bubble(x Msg, maxB int) string {
 		metaStyle = lipgloss.NewStyle().Foreground(cMagenta)
 	}
 	metaSt := func(s string) string { return metaStyle.Render(s) }
+	metaFull := func() string {
+		if tick == "" {
+			return metaSt(meta)
+		}
+		tc := lipgloss.NewStyle().Foreground(cMagenta)
+		if x.Status >= 3 {
+			tc = lipgloss.NewStyle().Foreground(lipgloss.Color("#53bdeb"))
+		}
+		return metaSt(timeStr) + tc.Render(tick)
+	}
 
 	var lines []string
 	if strings.HasSuffix(m.cur, "@g.us") && !x.FromMe {
@@ -1325,10 +1362,10 @@ func (m model) bubble(x Msg, maxB int) string {
 	lastW := lipgloss.Width(lines[len(lines)-1])
 	if !hasImg && lastW+2+mw <= inner {
 		bw := max(maxW, lastW+2+mw)
-		lines[len(lines)-1] += strings.Repeat(" ", bw-lastW-mw) + metaSt(meta)
+		lines[len(lines)-1] += strings.Repeat(" ", bw-lastW-mw) + metaFull()
 	} else {
 		bw := max(maxW, mw)
-		lines = append(lines, strings.Repeat(" ", bw-mw)+metaSt(meta))
+		lines = append(lines, strings.Repeat(" ", bw-mw)+metaFull())
 	}
 	body := strings.Join(lines, "\n")
 

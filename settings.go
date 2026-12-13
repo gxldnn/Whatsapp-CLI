@@ -16,12 +16,14 @@ const cfgFile = "wacli.json"
 type config struct {
 	Theme int    `json:"theme"`
 	Lang  string `json:"lang"` // "en" | "es"
+	// Volumen del sonido de notificación: 0 (silencio) a 100.
+	Volume int `json:"volume"`
 }
 
-var cfg = config{Theme: 0, Lang: "en"}
+var cfg = config{Theme: 0, Lang: "en", Volume: 100}
 
 func loadConfig() {
-	cfg = config{Theme: 0, Lang: "en"}
+	cfg = config{Theme: 0, Lang: "en", Volume: 100}
 	if b, err := os.ReadFile(cfgFile); err == nil {
 		_ = json.Unmarshal(b, &cfg)
 	}
@@ -31,6 +33,7 @@ func loadConfig() {
 	if cfg.Lang != "es" {
 		cfg.Lang = "en"
 	}
+	cfg.Volume = max(0, min(100, cfg.Volume))
 	applyTheme(cfg.Theme)
 }
 
@@ -200,6 +203,8 @@ var strs = map[string]map[string]string{
 		"settings":         "Settings",
 		"s_color":          "Base color",
 		"s_lang":           "Language",
+		"s_vol":            "Notification sound",
+		"s_muted":          "Muted",
 		"s_hint":           "←/→ change · ↑/↓ select · Tab menu · Esc close",
 		"c_blue":           "Blue",
 		"c_purple":         "Purple",
@@ -278,6 +283,8 @@ var strs = map[string]map[string]string{
 		"settings":         "Configuración",
 		"s_color":          "Color base",
 		"s_lang":           "Idioma",
+		"s_vol":            "Sonido de notificación",
+		"s_muted":          "Silenciado",
 		"s_hint":           "←/→ cambiar · ↑/↓ elegir · Tab menú · Esc cerrar",
 		"c_blue":           "Azul",
 		"c_purple":         "Morado",

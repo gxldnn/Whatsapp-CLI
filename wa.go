@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -30,21 +31,26 @@ import (
 
 const avatarTTL = 24 * time.Hour
 
+// Guarda la conexión y los datos principales de WhatsApp.
 type App struct {
 	ctx    context.Context
 	db     *sql.DB
 	client *whatsmeow.Client
 
 	mu    sync.Mutex
-	names map[string]string // jid -> nombre
-	known []types.JID       // contactos de la agenda (para chats sin mensajes)
+	names map[string]string
+	known []types.JID
 
-	namesTimer *time.Timer // debounce de la recarga de nombres
+	namesTimer *time.Timer
 
-	avatars   map[string]avatarRow // jid -> foto de perfil (miniatura)
+	avatars   map[string]avatarRow
 	avPending []string
 	avQueued  map[string]bool
 	avRunning bool
+
+	mediaOnce sync.Once
+	mediaKick chan struct{}
+	refTimer  *time.Timer
 }
 
 type chatItem struct {
@@ -55,17 +61,14 @@ type chatItem struct {
 	Group bool
 }
 
-// ---------- desbloqueo ----------
-
 func unlockCmd(pw string, create bool) tea.Cmd {
 	return func() tea.Msg {
 		if create {
-			moveAsideStaleDB() // garantiza que la base que se cree ahora es nueva
+			moveAsideStaleDB()
 		}
 		fail := func(err error) tea.Msg {
 			if create {
-				// Creación fallida: no dejamos ni salt ni base a medias,
-				// o el siguiente intento fallaría siempre.
+
 				os.Remove(saltFile)
 				removeDBFiles()
 			}
@@ -102,8 +105,11 @@ func unlockCmd(pw string, create bool) tea.Cmd {
 			names:    map[string]string{},
 			avatars:  loadAvatarRows(db),
 			avQueued: map[string]bool{},
+
+			mediaKick: make(chan struct{}, 1),
 		}
 		cli.AddEventHandler(app.handle)
+		debugf("=== arranque: build con registro de eventos v3 ===")
 		return unlockedMsg{app}
 	}
 }
@@ -144,13 +150,17 @@ func loadNamesCmd(a *App) tea.Cmd {
 	}
 }
 
-// ---------- eventos de WhatsApp ----------
-
 func (a *App) handle(evt interface{}) {
+	switch evt.(type) {
+	case *events.HistorySync:
+	default:
+		debugf("evento %T", evt)
+	}
 	switch v := evt.(type) {
 	case *events.Connected:
 		prog.Send(connectedMsg{})
 		go a.syncAppState()
+		a.startMedia()
 	case *events.PairSuccess:
 		prog.Send(connectedMsg{})
 	case *events.Disconnected:
@@ -165,10 +175,11 @@ func (a *App) handle(evt interface{}) {
 		}
 	case *events.HistorySync:
 		a.onHistory(v)
+	case *events.Receipt:
+		a.onReceipt(v)
 
-	// --- sincronización de nombres ---
 	case *events.Contact:
-		// Nombre de la agenda del móvil (app state).
+
 		if v.Action != nil {
 			if n := firstNonEmpty(v.Action.GetFullName(), v.Action.GetFirstName()); n != "" {
 				a.setName(a.norm(v.JID).String(), n, true)
@@ -185,7 +196,6 @@ func (a *App) handle(evt interface{}) {
 	}
 }
 
-// syncAppState pide al móvil los parches de la agenda (nombres de contactos).
 func (a *App) syncAppState() {
 	for _, n := range appstate.AllPatchNames {
 		_ = a.client.FetchAppState(a.ctx, n, false, false)
@@ -193,7 +203,6 @@ func (a *App) syncAppState() {
 	a.scheduleNames()
 }
 
-// scheduleNames agrupa ráfagas de eventos y recarga nombres una sola vez.
 func (a *App) scheduleNames() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -226,12 +235,86 @@ func (a *App) onHistory(v *events.HistorySync) {
 				continue
 			}
 			if m, ok := a.toMsg(evt, false); ok {
+				if m.FromMe {
+					m.Status = mapWebStatus(int32(hm.GetMessage().GetStatus()))
+				}
 				_ = saveMsg(a.db, m)
 			}
 		}
 	}
 	prog.Send(refreshMsg{})
 	a.scheduleNames()
+	a.kickMedia()
+}
+
+// Convierte el estado de WhatsApp Web (2 = enviado, 3 = entregado, 4/5 = leído)
+// a nuestros estados 1, 2 y 3.
+func mapWebStatus(s int32) int {
+	switch {
+	case s >= 4:
+		return 3
+	case s == 3:
+		return 2
+	default:
+		return 1
+	}
+}
+
+// Registro de diagnóstico: se escribe siempre en debug.log, junto al .exe
+// (o en la carpeta actual si no se puede). Bórralo cuando ya no lo necesites.
+func debugf(format string, args ...any) {
+	path := "debug.log"
+	if exe, err := os.Executable(); err == nil {
+		path = filepath.Join(filepath.Dir(exe), "debug.log")
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		f, err = os.OpenFile("debug.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return
+		}
+	}
+	defer f.Close()
+	fmt.Fprintf(f, time.Now().Format("15:04:05 ")+format+"\n", args...)
+}
+
+// Actualiza los ✓ cuando llegan confirmaciones de entrega o lectura.
+func (a *App) onReceipt(v *events.Receipt) {
+	st := 0
+	if !v.IsFromMe {
+		switch string(v.Type) {
+		case "", "delivery", "inactive":
+			st = 2
+		case "read", "played":
+			st = 3
+		}
+	}
+	rows := int64(0)
+	if st > 0 {
+		for _, id := range v.MessageIDs {
+			n, _ := setStatus(a.db, id, st)
+			rows += n
+		}
+		if rows > 0 {
+			a.refreshSoon()
+		}
+	}
+	debugf("receipt type=%q chat=%s sender=%s fromMe=%v ids=%v -> status %d, %d filas", v.Type, v.Chat, v.Sender, v.IsFromMe, v.MessageIDs, st, rows)
+}
+
+// Pide refrescar la pantalla, agrupando avisos seguidos en uno solo.
+func (a *App) refreshSoon() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.refTimer != nil {
+		return
+	}
+	a.refTimer = time.AfterFunc(400*time.Millisecond, func() {
+		a.mu.Lock()
+		a.refTimer = nil
+		a.mu.Unlock()
+		prog.Send(refreshMsg{})
+	})
 }
 
 func unwrap(m *waE2E.Message) *waE2E.Message {
@@ -254,9 +337,6 @@ func unwrap(m *waE2E.Message) *waE2E.Message {
 	return m
 }
 
-// Nota: los cuerpos de los mensajes "other" se guardan siempre con estos
-// marcadores en español (compatibles con tu base actual) y se traducen al
-// mostrarlos con locBody().
 func describe(m *waE2E.Message) (kind, body string, dl whatsmeow.DownloadableMessage) {
 	switch {
 	case m.GetConversation() != "":
@@ -282,7 +362,6 @@ func describe(m *waE2E.Message) (kind, body string, dl whatsmeow.DownloadableMes
 	return "", "", nil
 }
 
-// locBody traduce los marcadores guardados de los mensajes "other".
 func locBody(s string) string {
 	return strings.NewReplacer(
 		"[Vídeo]", T("pv_video"),
@@ -304,8 +383,7 @@ func (a *App) toMsg(v *events.Message, download bool) (Msg, bool) {
 	}
 	chat := a.norm(v.Info.Chat)
 	sender := a.norm(v.Info.Sender)
-	// Si WhatsApp envía el número real junto al ID interno (LID), lo usamos
-	// y recordamos la equivalencia para no duplicar el chat.
+
 	if chat.Server == types.HiddenUserServer {
 		alt := v.Info.SenderAlt
 		if v.Info.IsFromMe {
@@ -324,7 +402,7 @@ func (a *App) toMsg(v *events.Message, download bool) (Msg, bool) {
 		}
 	}
 	if chat.Server != types.DefaultUserServer && chat.Server != types.GroupServer && chat.Server != types.HiddenUserServer {
-		return Msg{}, false // estados, newsletters, broadcasts...
+		return Msg{}, false
 	}
 	if !v.Info.IsFromMe && v.Info.PushName != "" {
 		a.setName(sender.String(), v.Info.PushName, false)
@@ -338,6 +416,12 @@ func (a *App) toMsg(v *events.Message, download bool) (Msg, bool) {
 		Kind:   kind,
 		Body:   body,
 	}
+	if v.Info.IsFromMe {
+		msg.Status = 1
+	}
+	if dl != nil {
+		msg.DL, msg.Thumb = packDL(dl)
+	}
 	if download && dl != nil {
 		if data, err := a.client.Download(a.ctx, dl); err == nil && len(data) <= 25<<20 {
 			msg.Media = data
@@ -346,9 +430,6 @@ func (a *App) toMsg(v *events.Message, download bool) (Msg, bool) {
 	return msg, true
 }
 
-// ---------- nombres y chats ----------
-
-// norm convierte JIDs "lid" a número de teléfono cuando se puede.
 func (a *App) norm(j types.JID) types.JID {
 	j = j.ToNonAD()
 	if j.Server == types.HiddenUserServer {
@@ -392,13 +473,11 @@ func firstNonEmpty(v ...string) string {
 	return ""
 }
 
-// learnLID guarda la equivalencia LID -> número y programa una fusión de chats.
 func (a *App) learnLID(lid, pn types.JID) {
 	_ = a.client.Store.LIDs.PutLIDMapping(a.ctx, lid.ToNonAD(), pn.ToNonAD())
 	a.scheduleNames()
 }
 
-// mergeLIDChats une los chats guardados con LID en el chat de su número real.
 func (a *App) mergeLIDChats() {
 	for _, c := range lidChats(a.db) {
 		j, err := types.ParseJID(c)
@@ -419,13 +498,13 @@ func (a *App) loadNames() {
 	seen := map[string]bool{}
 	if cs, err := a.client.Store.Contacts.GetAllContacts(a.ctx); err == nil {
 		for jid, c := range cs {
-			j := a.norm(jid) // las entradas "lid" se unifican con su número
+			j := a.norm(jid)
 			n := firstNonEmpty(c.FullName, c.FirstName, c.BusinessName, c.PushName)
 			if n == "" {
 				continue
 			}
 			inBook := c.FullName != "" || c.FirstName != ""
-			// El nombre de la agenda siempre gana al nombre público (push name).
+
 			a.setName(j.String(), n, inBook)
 			if inBook && j.Server == types.DefaultUserServer && !seen[j.String()] {
 				seen[j.String()] = true
@@ -496,15 +575,12 @@ func (a *App) chatList() []chatItem {
 	return append(out, rest...)
 }
 
-// ---------- fotos de perfil ----------
-
 func (a *App) avatarData(jid string) []byte {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.avatars[jid].Data
 }
 
-// queueAvatars encola (sin duplicados) las fotos que faltan o están caducadas.
 func (a *App) queueAvatars(jids []string) {
 	a.mu.Lock()
 	for _, j := range jids {
@@ -541,7 +617,7 @@ func (a *App) avatarWorker() {
 
 		data, err := a.fetchAvatar(jid)
 		if errors.Is(err, whatsmeow.ErrNotConnected) {
-			// Sin conexión: vaciamos la cola; se volverá a encolar al refrescar.
+
 			a.mu.Lock()
 			a.avPending = nil
 			a.avQueued = map[string]bool{}
@@ -553,7 +629,7 @@ func (a *App) avatarWorker() {
 		a.mu.Lock()
 		delete(a.avQueued, jid)
 		if err != nil {
-			// Fallo temporal: reintento en ~10 min, conservando la foto anterior.
+
 			old := a.avatars[jid]
 			a.avatars[jid] = avatarRow{Data: old.Data, Fetched: now.Add(-avatarTTL + 10*time.Minute)}
 			a.mu.Unlock()
@@ -563,11 +639,10 @@ func (a *App) avatarWorker() {
 			_ = saveAvatar(a.db, jid, data, now)
 			prog.Send(avatarMsg{})
 		}
-		time.Sleep(300 * time.Millisecond) // no saturar al servidor
+		time.Sleep(300 * time.Millisecond)
 	}
 }
 
-// fetchAvatar devuelve (nil, nil) cuando el contacto no tiene foto o no es visible.
 func (a *App) fetchAvatar(jidStr string) ([]byte, error) {
 	jid, err := types.ParseJID(jidStr)
 	if err != nil {
@@ -600,20 +675,26 @@ func (a *App) fetchAvatar(jidStr string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }
 
-// ---------- envío ----------
-
 func sendTextCmd(a *App, chat, text string) tea.Cmd {
 	return func() tea.Msg {
 		jid, err := types.ParseJID(chat)
 		if err != nil {
 			return errMsg{err}
 		}
-		resp, err := a.client.SendMessage(a.ctx, jid, &waE2E.Message{Conversation: proto.String(text)})
+		// Se guarda ANTES de enviar: la confirmación de entrega puede llegar antes
+		// de que SendMessage devuelva, y si el mensaje aún no está en la base de
+		// datos la confirmación se perdería y se quedaría en ✓ para siempre.
+		id := a.client.GenerateMessageID()
+		m := Msg{ID: id, Chat: chat, Sender: a.me(), FromMe: true, TS: time.Now(), Kind: "text", Body: text, Status: 1}
+		_ = saveMsg(a.db, m)
+		debugf("enviando id=%s chat=%s", id, chat)
+		resp, err := a.client.SendMessage(a.ctx, jid, &waE2E.Message{Conversation: proto.String(text)}, whatsmeow.SendRequestExtra{ID: id})
+		debugf("enviado id=%s err=%v", id, err)
 		if err != nil {
+			_ = deleteMsg(a.db, chat, id)
 			return errMsg{fmt.Errorf(T("err_send")+": %w", err)}
 		}
-		m := Msg{ID: resp.ID, Chat: chat, Sender: a.me(), FromMe: true, TS: resp.Timestamp, Kind: "text", Body: text}
-		_ = saveMsg(a.db, m)
+		m.TS = resp.Timestamp
 		return newMsg{m}
 	}
 }
@@ -659,12 +740,15 @@ func sendImageCmd(a *App, chat, path string) tea.Cmd {
 			Height:        proto.Uint32(uint32(ic.Height)),
 			JPEGThumbnail: makeThumb(data),
 		}
-		resp, err := a.client.SendMessage(a.ctx, jid, &waE2E.Message{ImageMessage: im})
+		id := a.client.GenerateMessageID()
+		m := Msg{ID: id, Chat: chat, Sender: a.me(), FromMe: true, TS: time.Now(), Kind: "image", Media: data, Status: 1, Thumb: im.JPEGThumbnail}
+		_ = saveMsg(a.db, m)
+		resp, err := a.client.SendMessage(a.ctx, jid, &waE2E.Message{ImageMessage: im}, whatsmeow.SendRequestExtra{ID: id})
 		if err != nil {
+			_ = deleteMsg(a.db, chat, id)
 			return errMsg{fmt.Errorf(T("err_send")+": %w", err)}
 		}
-		m := Msg{ID: resp.ID, Chat: chat, Sender: a.me(), FromMe: true, TS: resp.Timestamp, Kind: "image", Media: data}
-		_ = saveMsg(a.db, m)
+		m.TS = resp.Timestamp
 		return newMsg{m}
 	}
 }

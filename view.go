@@ -8,11 +8,9 @@ import (
 	"runtime"
 )
 
-// Archivos temporales abiertos en el visor externo. Se borran al salir.
 var tmpFiles []string
 
-// openExternal guarda la imagen en un archivo temporal y la abre con el
-// visor predeterminado del sistema (a resolución completa).
+// Abre una imagen en el visor del sistema.
 func openExternal(data []byte) error {
 	if len(data) == 0 {
 		return errors.New("empty image")
@@ -26,7 +24,7 @@ func openExternal(data []byte) error {
 	case "image/webp":
 		ext = ".webp"
 	}
-	f, err := os.CreateTemp("", "wacli-*"+ext)
+	f, err := os.CreateTemp("", "whats-gocli-*"+ext)
 	if err != nil {
 		return err
 	}
@@ -51,9 +49,22 @@ func openExternal(data []byte) error {
 	return cmd.Start()
 }
 
-// cleanupTmp borra los temporales (mejor esfuerzo: en Windows no se puede
-// borrar un archivo que el visor aún tiene abierto).
+// Abre una dirección en el navegador predeterminado.
+func openBrowserURL(u string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", u)
+	case "darwin":
+		cmd = exec.Command("open", u)
+	default:
+		cmd = exec.Command("xdg-open", u)
+	}
+	return cmd.Start()
+}
+
 func cleanupTmp() {
+	stopGallery()
 	for _, f := range tmpFiles {
 		_ = os.Remove(f)
 	}

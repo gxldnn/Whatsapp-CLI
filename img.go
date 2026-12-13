@@ -14,10 +14,7 @@ import (
 	_ "golang.org/x/image/webp"
 )
 
-
-// opaqueRGB des-premultiplica los canales devueltos por RGBAAt. La consola
-// no admite alfa por píxel, así que los píxeles parcialmente transparentes
-// se muestran con su color original; los totalmente transparentes se omiten.
+// Convierte el color con transparencia a un color RGB normal.
 func opaqueRGB(c color.RGBA) (uint8, uint8, uint8) {
 	if c.A == 0 {
 		return 0, 0, 0
@@ -27,9 +24,6 @@ func opaqueRGB(c color.RGBA) (uint8, uint8, uint8) {
 	b := uint16(c.B) * 255 / uint16(c.A)
 	return uint8(min(r, 255)), uint8(min(g, 255)), uint8(min(b, 255))
 }
-
-// renderImage convierte una imagen en bloques "▀" con color real (truecolor):
-// cada celda de la terminal muestra 2 píxeles (arriba = texto, abajo = fondo).
 
 func renderImage(data []byte, maxCols, maxRows int) (string, error) {
 	img, _, err := image.Decode(bytes.NewReader(data))
@@ -48,8 +42,6 @@ func renderImage(data []byte, maxCols, maxRows int) (string, error) {
 		return "", fmt.Errorf("dimensiones de renderizado inválidas")
 	}
 
-	// Calculamos el escalado para aprovechar todo el espacio disponible.
-	// Permitimos ampliar imágenes pequeñas.
 	scale := float64(maxCols) / float64(w)
 
 	if s := float64(maxRows*2) / float64(h); s < scale {
@@ -59,8 +51,6 @@ func renderImage(data []byte, maxCols, maxRows int) (string, error) {
 	tw := max(1, int(float64(w)*scale))
 	th := max(2, int(float64(h)*scale))
 
-	// Necesitamos una altura par porque cada carácter representa
-	// dos píxeles verticales.
 	if th%2 != 0 {
 		th--
 	}
@@ -71,7 +61,6 @@ func renderImage(data []byte, maxCols, maxRows int) (string, error) {
 
 	dst := image.NewRGBA(image.Rect(0, 0, tw, th))
 
-	// Interpolación de mayor calidad.
 	xdraw.CatmullRom.Scale(
 		dst,
 		dst.Bounds(),
@@ -148,7 +137,6 @@ func renderAvatar(data []byte, cols, rows int) (string, error) {
 		return "", fmt.Errorf("dimensiones de avatar inválidas")
 	}
 
-	// Recorte cuadrado centrado.
 	x0 := b.Min.X + (b.Dx()-side)/2
 	y0 := b.Min.Y + (b.Dy()-side)/2
 
@@ -164,7 +152,6 @@ func renderAvatar(data []byte, cols, rows int) (string, error) {
 
 	dst := image.NewRGBA(image.Rect(0, 0, tw, th))
 
-	// Mejor interpolación, especialmente al ampliar avatares pequeños.
 	xdraw.CatmullRom.Scale(
 		dst,
 		dst.Bounds(),

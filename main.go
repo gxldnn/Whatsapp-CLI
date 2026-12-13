@@ -7,10 +7,11 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-// prog se usa para enviar eventos de WhatsApp (goroutines) a la interfaz.
 var prog *tea.Program
 
+// Punto de entrada del programa.
 func main() {
+	debugf("=== inicio del programa ===")
 	prog = tea.NewProgram(newModel(), tea.WithAltScreen(), tea.WithMouseCellMotion())
 	if _, err := prog.Run(); err != nil {
 		fmt.Println("error:", err)
