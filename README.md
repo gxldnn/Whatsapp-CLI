@@ -24,8 +24,8 @@ La visualización de imágenes, fotografías de perfil y stickers puede variar s
 ## Compilación
 
 ```bash
-git clone <URL_DEL_REPOSITORIO>
-cd WaCLI
+git clone https://github.com/gxldnn/Whatsapp-CLI.git
+cd Whatsapp-CLI
 go build -o wacli .
 ```
 
