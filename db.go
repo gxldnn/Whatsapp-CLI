@@ -45,35 +45,49 @@ func deriveKey(pw string, create bool) (string, error) {
 	return hex.EncodeToString(key), nil
 }
 
+
 func openDB(hexKey string) (*sql.DB, error) {
-	dsn := fmt.Sprintf("file:%s?vfs=adiantum&_pragma=hexkey(%s)&_pragma=foreign_keys(1)&_pragma=busy_timeout(10000)", dbFile, hexKey)
+	// La clave hexadecimal debe pasarse como argumento de conexión,
+	// no como una instrucción PRAGMA.
+	dsn := fmt.Sprintf(
+		"file:%s?vfs=adiantum&hexkey=%s",
+		dbFile,
+		hexKey,
+	)
+
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, err
 	}
+
+	// Verificar que la base de datos se puede abrir.
 	var n int
 	if err := db.QueryRow("SELECT count(*) FROM sqlite_master").Scan(&n); err != nil {
 		db.Close()
+
 		msg := strings.ToLower(err.Error())
-		// Clave incorrecta => el archivo "no parece una base de datos".
-		if strings.Contains(msg, "not a database") || strings.Contains(msg, "malformed") || strings.Contains(msg, "corrupt") {
+
+		if strings.Contains(msg, "not a database") ||
+			strings.Contains(msg, "malformed") ||
+			strings.Contains(msg, "corrupt") {
 			return nil, errors.New(T("wrong_pw"))
 		}
-		// Cualquier otra cosa (archivo bloqueado, permisos...) se muestra tal cual.
+
 		return nil, fmt.Errorf(T("db_error"), err)
 	}
-	return db, nil
-}
 
-func dbFiles() []string {
-	return []string{dbFile, dbFile + "-journal", dbFile + "-wal", dbFile + "-shm"}
-}
-
-// removeDBFiles borra la base y sus archivos auxiliares.
-func removeDBFiles() {
-	for _, f := range dbFiles() {
-		os.Remove(f)
+	// Configuración de SQLite después de abrir la conexión.
+	if _, err := db.Exec("PRAGMA foreign_keys = ON"); err != nil {
+		db.Close()
+		return nil, err
 	}
+
+	if _, err := db.Exec("PRAGMA busy_timeout = 10000"); err != nil {
+		db.Close()
+		return nil, err
+	}
+
+	return db, nil
 }
 
 // moveAsideStaleDB: si vamos a crear una contraseña nueva pero ya existe un
