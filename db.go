@@ -25,7 +25,8 @@ func saltExists() bool {
 	return err == nil
 }
 
-// Genera la clave que se usa para cifrar la base de datos.
+// deriveKey: misma derivación que la versión anterior (Argon2id 64 MiB, 3 it, 4 hilos),
+// así tu session.db actual sigue abriéndose con tu contraseña.
 func deriveKey(pw string, create bool) (string, error) {
 	salt, err := os.ReadFile(saltFile)
 	if err != nil {
@@ -54,11 +55,11 @@ func openDB(hexKey string) (*sql.DB, error) {
 	if err := db.QueryRow("SELECT count(*) FROM sqlite_master").Scan(&n); err != nil {
 		db.Close()
 		msg := strings.ToLower(err.Error())
-
+		// Clave incorrecta => el archivo "no parece una base de datos".
 		if strings.Contains(msg, "not a database") || strings.Contains(msg, "malformed") || strings.Contains(msg, "corrupt") {
 			return nil, errors.New(T("wrong_pw"))
 		}
-
+		// Cualquier otra cosa (archivo bloqueado, permisos...) se muestra tal cual.
 		return nil, fmt.Errorf(T("db_error"), err)
 	}
 	return db, nil
@@ -68,12 +69,16 @@ func dbFiles() []string {
 	return []string{dbFile, dbFile + "-journal", dbFile + "-wal", dbFile + "-shm"}
 }
 
+// removeDBFiles borra la base y sus archivos auxiliares.
 func removeDBFiles() {
 	for _, f := range dbFiles() {
 		os.Remove(f)
 	}
 }
 
+// moveAsideStaleDB: si vamos a crear una contraseña nueva pero ya existe un
+// session.db (sin su salt no se puede abrir con ninguna contraseña), lo
+// apartamos como copia en vez de borrarlo, para empezar con una base limpia.
 func moveAsideStaleDB() {
 	if _, err := os.Stat(dbFile); err != nil {
 		return
@@ -86,13 +91,14 @@ func moveAsideStaleDB() {
 	}
 }
 
+// Msg es un mensaje guardado en nuestra propia tabla (dentro de la base cifrada).
 type Msg struct {
 	ID     string
 	Chat   string
 	Sender string
 	FromMe bool
 	TS     time.Time
-	Kind   string
+	Kind   string // text | image | sticker | other
 	Body   string
 	Media  []byte
 }
@@ -113,7 +119,7 @@ func initSchema(db *sql.DB) error {
 	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS wa_idx_chat_ts ON wa_messages (chat, ts)`); err != nil {
 		return err
 	}
-
+	// Fotos de perfil (miniaturas) de contactos y grupos. data NULL = sin foto.
 	_, err := db.Exec(`CREATE TABLE IF NOT EXISTS wa_avatars_hd (
 		jid TEXT PRIMARY KEY,
 		data BLOB,
@@ -219,6 +225,7 @@ func lastPerChat(db *sql.DB) []lastRow {
 	return out
 }
 
+// lidChats devuelve los chats guardados bajo un ID interno (@lid).
 func lidChats(db *sql.DB) []string {
 	rows, err := db.Query(`SELECT DISTINCT chat FROM wa_messages WHERE chat LIKE '%@lid'`)
 	if err != nil {
@@ -235,6 +242,7 @@ func lidChats(db *sql.DB) []string {
 	return out
 }
 
+// moveChat pasa todos los mensajes de un chat a otro (fusión de duplicados).
 func moveChat(db *sql.DB, from, to string) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -244,7 +252,7 @@ func moveChat(db *sql.DB, from, to string) error {
 		tx.Rollback()
 		return err
 	}
-
+	// Lo que no se pudo mover es un duplicado exacto (mismo id): se descarta.
 	if _, err := tx.Exec(`DELETE FROM wa_messages WHERE chat = ?`, from); err != nil {
 		tx.Rollback()
 		return err

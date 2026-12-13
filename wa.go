@@ -30,19 +30,18 @@ import (
 
 const avatarTTL = 24 * time.Hour
 
-// Guarda la conexión y los datos principales de WhatsApp.
 type App struct {
 	ctx    context.Context
 	db     *sql.DB
 	client *whatsmeow.Client
 
 	mu    sync.Mutex
-	names map[string]string
-	known []types.JID
+	names map[string]string // jid -> nombre
+	known []types.JID       // contactos de la agenda (para chats sin mensajes)
 
-	namesTimer *time.Timer
+	namesTimer *time.Timer // debounce de la recarga de nombres
 
-	avatars   map[string]avatarRow
+	avatars   map[string]avatarRow // jid -> foto de perfil (miniatura)
 	avPending []string
 	avQueued  map[string]bool
 	avRunning bool
@@ -56,14 +55,17 @@ type chatItem struct {
 	Group bool
 }
 
+// ---------- desbloqueo ----------
+
 func unlockCmd(pw string, create bool) tea.Cmd {
 	return func() tea.Msg {
 		if create {
-			moveAsideStaleDB()
+			moveAsideStaleDB() // garantiza que la base que se cree ahora es nueva
 		}
 		fail := func(err error) tea.Msg {
 			if create {
-
+				// Creación fallida: no dejamos ni salt ni base a medias,
+				// o el siguiente intento fallaría siempre.
 				os.Remove(saltFile)
 				removeDBFiles()
 			}
@@ -142,6 +144,8 @@ func loadNamesCmd(a *App) tea.Cmd {
 	}
 }
 
+// ---------- eventos de WhatsApp ----------
+
 func (a *App) handle(evt interface{}) {
 	switch v := evt.(type) {
 	case *events.Connected:
@@ -162,8 +166,9 @@ func (a *App) handle(evt interface{}) {
 	case *events.HistorySync:
 		a.onHistory(v)
 
+	// --- sincronización de nombres ---
 	case *events.Contact:
-
+		// Nombre de la agenda del móvil (app state).
 		if v.Action != nil {
 			if n := firstNonEmpty(v.Action.GetFullName(), v.Action.GetFirstName()); n != "" {
 				a.setName(a.norm(v.JID).String(), n, true)
@@ -180,6 +185,7 @@ func (a *App) handle(evt interface{}) {
 	}
 }
 
+// syncAppState pide al móvil los parches de la agenda (nombres de contactos).
 func (a *App) syncAppState() {
 	for _, n := range appstate.AllPatchNames {
 		_ = a.client.FetchAppState(a.ctx, n, false, false)
@@ -187,6 +193,7 @@ func (a *App) syncAppState() {
 	a.scheduleNames()
 }
 
+// scheduleNames agrupa ráfagas de eventos y recarga nombres una sola vez.
 func (a *App) scheduleNames() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -247,6 +254,9 @@ func unwrap(m *waE2E.Message) *waE2E.Message {
 	return m
 }
 
+// Nota: los cuerpos de los mensajes "other" se guardan siempre con estos
+// marcadores en español (compatibles con tu base actual) y se traducen al
+// mostrarlos con locBody().
 func describe(m *waE2E.Message) (kind, body string, dl whatsmeow.DownloadableMessage) {
 	switch {
 	case m.GetConversation() != "":
@@ -272,6 +282,7 @@ func describe(m *waE2E.Message) (kind, body string, dl whatsmeow.DownloadableMes
 	return "", "", nil
 }
 
+// locBody traduce los marcadores guardados de los mensajes "other".
 func locBody(s string) string {
 	return strings.NewReplacer(
 		"[Vídeo]", T("pv_video"),
@@ -293,7 +304,8 @@ func (a *App) toMsg(v *events.Message, download bool) (Msg, bool) {
 	}
 	chat := a.norm(v.Info.Chat)
 	sender := a.norm(v.Info.Sender)
-
+	// Si WhatsApp envía el número real junto al ID interno (LID), lo usamos
+	// y recordamos la equivalencia para no duplicar el chat.
 	if chat.Server == types.HiddenUserServer {
 		alt := v.Info.SenderAlt
 		if v.Info.IsFromMe {
@@ -312,7 +324,7 @@ func (a *App) toMsg(v *events.Message, download bool) (Msg, bool) {
 		}
 	}
 	if chat.Server != types.DefaultUserServer && chat.Server != types.GroupServer && chat.Server != types.HiddenUserServer {
-		return Msg{}, false
+		return Msg{}, false // estados, newsletters, broadcasts...
 	}
 	if !v.Info.IsFromMe && v.Info.PushName != "" {
 		a.setName(sender.String(), v.Info.PushName, false)
@@ -334,6 +346,9 @@ func (a *App) toMsg(v *events.Message, download bool) (Msg, bool) {
 	return msg, true
 }
 
+// ---------- nombres y chats ----------
+
+// norm convierte JIDs "lid" a número de teléfono cuando se puede.
 func (a *App) norm(j types.JID) types.JID {
 	j = j.ToNonAD()
 	if j.Server == types.HiddenUserServer {
@@ -377,11 +392,13 @@ func firstNonEmpty(v ...string) string {
 	return ""
 }
 
+// learnLID guarda la equivalencia LID -> número y programa una fusión de chats.
 func (a *App) learnLID(lid, pn types.JID) {
 	_ = a.client.Store.LIDs.PutLIDMapping(a.ctx, lid.ToNonAD(), pn.ToNonAD())
 	a.scheduleNames()
 }
 
+// mergeLIDChats une los chats guardados con LID en el chat de su número real.
 func (a *App) mergeLIDChats() {
 	for _, c := range lidChats(a.db) {
 		j, err := types.ParseJID(c)
@@ -402,13 +419,13 @@ func (a *App) loadNames() {
 	seen := map[string]bool{}
 	if cs, err := a.client.Store.Contacts.GetAllContacts(a.ctx); err == nil {
 		for jid, c := range cs {
-			j := a.norm(jid)
+			j := a.norm(jid) // las entradas "lid" se unifican con su número
 			n := firstNonEmpty(c.FullName, c.FirstName, c.BusinessName, c.PushName)
 			if n == "" {
 				continue
 			}
 			inBook := c.FullName != "" || c.FirstName != ""
-
+			// El nombre de la agenda siempre gana al nombre público (push name).
 			a.setName(j.String(), n, inBook)
 			if inBook && j.Server == types.DefaultUserServer && !seen[j.String()] {
 				seen[j.String()] = true
@@ -479,12 +496,15 @@ func (a *App) chatList() []chatItem {
 	return append(out, rest...)
 }
 
+// ---------- fotos de perfil ----------
+
 func (a *App) avatarData(jid string) []byte {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.avatars[jid].Data
 }
 
+// queueAvatars encola (sin duplicados) las fotos que faltan o están caducadas.
 func (a *App) queueAvatars(jids []string) {
 	a.mu.Lock()
 	for _, j := range jids {
@@ -521,7 +541,7 @@ func (a *App) avatarWorker() {
 
 		data, err := a.fetchAvatar(jid)
 		if errors.Is(err, whatsmeow.ErrNotConnected) {
-
+			// Sin conexión: vaciamos la cola; se volverá a encolar al refrescar.
 			a.mu.Lock()
 			a.avPending = nil
 			a.avQueued = map[string]bool{}
@@ -533,7 +553,7 @@ func (a *App) avatarWorker() {
 		a.mu.Lock()
 		delete(a.avQueued, jid)
 		if err != nil {
-
+			// Fallo temporal: reintento en ~10 min, conservando la foto anterior.
 			old := a.avatars[jid]
 			a.avatars[jid] = avatarRow{Data: old.Data, Fetched: now.Add(-avatarTTL + 10*time.Minute)}
 			a.mu.Unlock()
@@ -543,10 +563,11 @@ func (a *App) avatarWorker() {
 			_ = saveAvatar(a.db, jid, data, now)
 			prog.Send(avatarMsg{})
 		}
-		time.Sleep(300 * time.Millisecond)
+		time.Sleep(300 * time.Millisecond) // no saturar al servidor
 	}
 }
 
+// fetchAvatar devuelve (nil, nil) cuando el contacto no tiene foto o no es visible.
 func (a *App) fetchAvatar(jidStr string) ([]byte, error) {
 	jid, err := types.ParseJID(jidStr)
 	if err != nil {
@@ -578,6 +599,8 @@ func (a *App) fetchAvatar(jidStr string) ([]byte, error) {
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }
+
+// ---------- envío ----------
 
 func sendTextCmd(a *App, chat, text string) tea.Cmd {
 	return func() tea.Msg {

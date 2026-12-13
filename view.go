@@ -8,9 +8,11 @@ import (
 	"runtime"
 )
 
+// Archivos temporales abiertos en el visor externo. Se borran al salir.
 var tmpFiles []string
 
-// Abre una imagen en el visor del sistema.
+// openExternal guarda la imagen en un archivo temporal y la abre con el
+// visor predeterminado del sistema (a resolución completa).
 func openExternal(data []byte) error {
 	if len(data) == 0 {
 		return errors.New("empty image")
@@ -49,6 +51,8 @@ func openExternal(data []byte) error {
 	return cmd.Start()
 }
 
+// cleanupTmp borra los temporales (mejor esfuerzo: en Windows no se puede
+// borrar un archivo que el visor aún tiene abierto).
 func cleanupTmp() {
 	for _, f := range tmpFiles {
 		_ = os.Remove(f)
